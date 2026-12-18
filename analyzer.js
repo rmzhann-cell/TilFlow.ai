@@ -1,4 +1,4 @@
-/* TilFlow — Gladia API v2 Voice Engine, Gemini Kazakh Teacher Engine & Official 7th-Grade Analyzer */
+/* TilFlow — Gemini API Voice Engine (+ Web Speech API browser fallback), Gemini Kazakh Teacher Engine & Official 7th-Grade Analyzer */
 (function (global) {
   'use strict';
 
@@ -620,7 +620,14 @@
       })
       .catch(function (err) {
         if (timer) global.clearTimeout(timer);
-        throw err;
+        var wrapped = err instanceof Error ? err : new Error(String(err));
+        if (wrapped.name === 'AbortError') {
+          wrapped.isTimeout = true;
+        } else {
+          /* "Failed to fetch" / "NetworkError" / "Load failed" = CORS, offline or blocked request */
+          wrapped.isNetwork = true;
+        }
+        throw wrapped;
       });
   }
 
@@ -1019,15 +1026,68 @@
     return counts;
   }
 
+  function normalizeWordToken(w) {
+    return String(w || '')
+      .toLowerCase()
+      .replace(/[«»"„“”()\[\],.!?:;–—\-]/g, '')
+      .trim();
+  }
+
+  /**
+   * Word-by-word comparison for Kazakh proverbs & pronunciation cards.
+   * Returns { accuracy, grade10, matchedCount, totalCount, words: [{ word, ok }] }.
+   */
+  function compareKazakhSpeech(spokenText, targetText) {
+    var rawTargetWords = String(targetText || '').trim().split(/\s+/).filter(function (tok) {
+      return normalizeWordToken(tok).length > 0;
+    });
+    var spokenTokens = String(spokenText || '').trim().split(/\s+/).map(normalizeWordToken).filter(Boolean);
+
+    if (!rawTargetWords.length) {
+      return { accuracy: 0, grade10: 3, matchedCount: 0, totalCount: 0, words: [] };
+    }
+
+    var pool = spokenTokens.slice();
+    var matchedCount = 0;
+    var words = rawTargetWords.map(function (origWord) {
+      var cleanTarget = normalizeWordToken(origWord);
+      var hitIdx = pool.indexOf(cleanTarget);
+      if (hitIdx !== -1) {
+        pool.splice(hitIdx, 1);
+        matchedCount += 1;
+        return { word: origWord, ok: true };
+      }
+      /* Allow minor inflection tolerance only when the root matches closely (>=4 chars prefix match) */
+      var approxIdx = pool.findIndex(function (s) {
+        return cleanTarget.length >= 5 && s.length >= 5 && (s.indexOf(cleanTarget) === 0 || cleanTarget.indexOf(s) === 0);
+      });
+      if (approxIdx !== -1) {
+        pool.splice(approxIdx, 1);
+        matchedCount += 1;
+        return { word: origWord, ok: true };
+      }
+      return { word: origWord, ok: false };
+    });
+
+    var accuracy = Math.round((matchedCount / rawTargetWords.length) * 100);
+    return {
+      accuracy: accuracy,
+      grade10: scoreToGrade10(accuracy),
+      matchedCount: matchedCount,
+      totalCount: rawTargetWords.length,
+      words: words
+    };
+  }
+
   /* TTS Pronunciation via Web Speech API (STRICTLY NO <audio> element) */
-  function speakKazakh(text) {
+  function speakKazakh(text, rate) {
     var clean = String(text || '').trim();
     if (!clean || typeof global.speechSynthesis === 'undefined') return false;
     try {
       global.speechSynthesis.cancel();
       var utter = new global.SpeechSynthesisUtterance(clean);
       utter.lang = 'kk-KZ';
-      utter.rate = 0.92;
+      utter.rate = (typeof rate === 'number' && rate >= 0.4 && rate <= 1.8) ? rate : 0.92;
       var voices = global.speechSynthesis.getVoices ? global.speechSynthesis.getVoices() : [];
       var kkVoice = voices.find(function (v) { return /^kk/i.test(v.lang); });
       var ruVoice = voices.find(function (v) { return /^ru/i.test(v.lang); });
@@ -1041,8 +1101,9 @@
   }
 
   /* ======================================================================= */
-  /* 8. VOICE ENGINE: GLADIA API v2 -> GEMINI API -> GROQ WHISPER            */
-  /*    STRICTLY NO <audio> ELEMENTS                                         */
+  /* 8. VOICE ENGINE: GEMINI API (default) -> WEB SPEECH API (browser)       */
+  /*    Optional explicit providers: Gladia v2 / Groq Whisper                */
+  /*    STRICTLY NO <audio> ELEMENTS, NO localhost / 127.0.0.1 REQUESTS      */
   /* ======================================================================= */
   var mediaRecorder = null;
   var activeStream = null;
@@ -1053,6 +1114,195 @@
   var recordingStartMs = 0;
   var silenceAudioCtx = null;
   var silenceRafId = null;
+
+  /* ----------------------------------------------------------------------- */
+  /* Web Speech API shadow recognizer: runs in parallel with MediaRecorder,  */
+  /* so if Gemini fails (Failed to fetch / CORS / 403) the text is ready     */
+  /* instantly without asking the student to speak again.                    */
+  /* ----------------------------------------------------------------------- */
+  var SpeechRecCtor = global.SpeechRecognition || global.webkitSpeechRecognition || null;
+  var shadow = {
+    rec: null,
+    active: false,
+    lang: 'kk-KZ',
+    triedRu: false,
+    finalText: '',
+    interimText: '',
+    error: '',
+    stopPromise: null,
+    lastResult: null
+  };
+
+  function isBrowserSttSupported() {
+    return Boolean(SpeechRecCtor);
+  }
+
+  function launchShadowRecognizer(lang) {
+    if (!SpeechRecCtor) return;
+    var rec;
+    try {
+      rec = new SpeechRecCtor();
+    } catch (e) {
+      shadow.error = 'init-failed';
+      return;
+    }
+    shadow.rec = rec;
+    shadow.lang = lang;
+    rec.lang = lang;
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+
+    rec.onresult = function (ev) {
+      var interim = '';
+      for (var i = ev.resultIndex; i < ev.results.length; i++) {
+        var res = ev.results[i];
+        var piece = res && res[0] ? String(res[0].transcript || '').trim() : '';
+        if (!piece) continue;
+        if (res.isFinal) {
+          shadow.finalText = shadow.finalText ? (shadow.finalText + ' ' + piece) : piece;
+        } else {
+          interim += (interim ? ' ' : '') + piece;
+        }
+      }
+      shadow.interimText = interim;
+    };
+
+    rec.onerror = function (ev) {
+      var code = ev && ev.error ? ev.error : 'unknown';
+      shadow.error = code;
+      /* kk-KZ not available or silent in this browser -> switch to ru-RU */
+      if ((code === 'language-not-supported' || code === 'no-speech') && !shadow.triedRu && !shadow.finalText && !shadow.interimText) {
+        shadow.triedRu = true;
+        shadow.pendingLang = 'ru-RU';
+      }
+    };
+
+    rec.onend = function () {
+      if (shadow.rec !== rec) return;
+      if (shadow.active) {
+        /* Chrome ends continuous sessions after silence/~60s: restart while still recording */
+        var nextLang = shadow.pendingLang || shadow.lang;
+        shadow.pendingLang = null;
+        if (shadow.error === 'not-allowed' || shadow.error === 'service-not-allowed') return;
+        global.setTimeout(function () {
+          if (shadow.active) launchShadowRecognizer(nextLang);
+        }, 120);
+      } else if (typeof shadow.onFinished === 'function') {
+        var cb = shadow.onFinished;
+        shadow.onFinished = null;
+        cb();
+      }
+    };
+
+    try {
+      rec.start();
+    } catch (e) {
+      shadow.error = 'start-failed';
+    }
+  }
+
+  function startShadowRecognition() {
+    shadow.finalText = '';
+    shadow.interimText = '';
+    shadow.error = '';
+    shadow.triedRu = false;
+    shadow.pendingLang = null;
+    shadow.stopPromise = null;
+    shadow.lastResult = null;
+    if (!SpeechRecCtor) return;
+    shadow.active = true;
+    launchShadowRecognizer('kk-KZ');
+  }
+
+  function collectShadowResult() {
+    var text = (shadow.finalText + ' ' + shadow.interimText).replace(/\s+/g, ' ').trim();
+    shadow.lastResult = {
+      text: text,
+      lang: shadow.lang,
+      error: shadow.error,
+      supported: isBrowserSttSupported()
+    };
+    return shadow.lastResult;
+  }
+
+  function stopShadowRecognition() {
+    if (!SpeechRecCtor) {
+      shadow.stopPromise = Promise.resolve({ text: '', lang: '', error: 'not-supported', supported: false });
+      return shadow.stopPromise;
+    }
+    shadow.active = false;
+    shadow.stopPromise = new Promise(function (resolve) {
+      var done = false;
+      function finish() {
+        if (done) return;
+        done = true;
+        resolve(collectShadowResult());
+      }
+      shadow.onFinished = finish;
+      /* Give the browser up to 1.6 s to deliver the last final result */
+      global.setTimeout(finish, 1600);
+      try {
+        if (shadow.rec) shadow.rec.stop();
+        else finish();
+      } catch (e) {
+        finish();
+      }
+    });
+    return shadow.stopPromise;
+  }
+
+  function awaitShadowTranscript() {
+    if (shadow.stopPromise) return shadow.stopPromise;
+    if (shadow.lastResult) return Promise.resolve(shadow.lastResult);
+    if (shadow.active) return stopShadowRecognition();
+    return Promise.resolve({ text: '', lang: '', error: SpeechRecCtor ? 'no-session' : 'not-supported', supported: isBrowserSttSupported() });
+  }
+
+  function describeShadowError(code) {
+    switch (code) {
+      case 'not-supported': return 'браузер не поддерживает Web Speech API — откройте сайт в Google Chrome или Microsoft Edge';
+      case 'not-allowed':
+      case 'service-not-allowed': return 'нет разрешения на распознавание речи в браузере';
+      case 'network': return 'сервис распознавания браузера недоступен по сети';
+      case 'no-speech': return 'браузер не услышал речь';
+      case 'audio-capture': return 'браузер не получил доступ к микрофону';
+      case 'language-not-supported': return 'язык kk-KZ / ru-RU не поддерживается браузером';
+      default: return 'браузер не распознал речь';
+    }
+  }
+
+  /* Human-readable reason instead of a dry "Failed to fetch" */
+  function describeSttError(err, providerLabel) {
+    var p = providerLabel || 'Gemini API';
+    if (!err) return 'Не удалось расшифровать речь.';
+    if (err.isNoSpeech || err.isSilent || err.friendly) return err.message;
+    var msg = String(err.message || err);
+    var status = Number(err.status || ((msg.match(/HTTP\s+(\d{3})/) || [])[1]) || 0);
+
+    if (err.isTimeout || err.name === 'AbortError' || /aborted|timeout/i.test(msg)) {
+      return 'Запрос к ' + p + ' превысил время ожидания (20 сек) — проверьте интернет-соединение или включите браузерный ввод.';
+    }
+    if (err.isNetwork || /failed to fetch|networkerror|load failed|network request failed|cors/i.test(msg)) {
+      return 'Запрос к ' + p + ' заблокирован CORS или сетью — проверьте провайдер Gemini в настройках API.';
+    }
+    if (status === 401 || status === 403) {
+      return 'Ключ ' + p + ' заблокирован или отклонён (HTTP ' + status + ') — замените ключ или выберите «Браузер (Web Speech)» в настройках API.';
+    }
+    if (status === 400) {
+      return 'Запрос к ' + p + ' отклонён (HTTP 400) — проверьте корректность API-ключа в настройках.';
+    }
+    if (status === 404) {
+      return 'Модель ' + p + ' недоступна (HTTP 404) — проверьте доступ к модели или переключитесь на «Браузер (Web Speech)».';
+    }
+    if (status === 429) {
+      return 'Превышен лимит запросов ' + p + ' (HTTP 429) — используйте кнопку «Сказать через браузер (Web Speech)».';
+    }
+    if (status >= 500) {
+      return 'Сервер ' + p + ' временно недоступен (HTTP ' + status + ').';
+    }
+    return msg;
+  }
 
   function blobToBase64(blob) {
     return new Promise(function (resolve, reject) {
@@ -1333,7 +1583,11 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
       }, 20000).then(function (resp) {
-        if (!resp.ok) throw new Error('Gemini ' + model + ' HTTP ' + resp.status);
+        if (!resp.ok) {
+          var httpErr = new Error('Gemini ' + model + ' HTTP ' + resp.status);
+          httpErr.status = resp.status;
+          throw httpErr;
+        }
         return resp.json();
       }).then(function (data) {
         var cand = data && data.candidates && data.candidates[0];
@@ -1347,6 +1601,10 @@
         return { text: txt, provider: 'Gemini (' + model + ')' };
       }).catch(function (err) {
         if (err && err.isNoSpeech) return Promise.reject(err);
+        /* Network / CORS / blocked or invalid key: other models will fail the same way -> go straight to browser fallback */
+        if (err && (err.isNetwork || err.status === 400 || err.status === 401 || err.status === 403)) {
+          return Promise.reject(err);
+        }
         return tryNextModel(err);
       });
     }
@@ -1377,52 +1635,97 @@
     });
   }
 
+  /**
+   * Voice pipeline (no localhost, no backend):
+   *   default: Gemini API (generativelanguage.googleapis.com) -> Web Speech API (browser, kk-KZ / ru-RU)
+   *   'browser': Web Speech API only (no API keys at all)
+   *   'gladia' / 'groq': only when explicitly selected by the teacher, then Gemini, then browser.
+   * Gladia is NEVER used in the default chain (it is frequently blocked by CORS in browsers).
+   */
   function transcribeBlob(blob, onStatus) {
-    if (!blob || blob.size === 0) {
-      return Promise.reject(new Error('Микрофон не записал звук — проверьте выбранный микрофон в браузере и скажите громче'));
+    recordingState = 'transcribing';
+    var keys = getApiKeys();
+
+    function finish(result) {
+      recordingState = 'idle';
+      return result;
+    }
+    function fail(err) {
+      recordingState = 'idle';
+      throw err;
     }
 
-    recordingState = 'transcribing';
+    function useBrowserFallback(reasonErr, reasonText) {
+      if (onStatus) onStatus('Резерв: распознавание браузером (Web Speech API · kk-KZ / ru-RU)...');
+      return awaitShadowTranscript().then(function (shadowRes) {
+        if (shadowRes && shadowRes.text) {
+          return {
+            text: shadowRes.text,
+            provider: 'Браузер (Web Speech API · ' + (shadowRes.lang || 'kk-KZ') + ')',
+            fallbackReason: reasonText || ''
+          };
+        }
+        var browserPart = describeShadowError(shadowRes && shadowRes.supported === false ? 'not-supported' : (shadowRes && shadowRes.error) || '');
+        var finalMsg = reasonText
+          ? (reasonText + ' Резервное распознавание браузером тоже не сработало: ' + browserPart + '. Скажите фразу ещё раз или введите текст вручную.')
+          : ('Распознавание браузером не сработало: ' + browserPart + '. Скажите фразу ещё раз или введите текст вручную.');
+        var e = new Error(finalMsg);
+        e.friendly = true;
+        if (reasonErr && (reasonErr.isNoSpeech || reasonErr.isSilent)) e.isNoSpeech = true;
+        throw e;
+      });
+    }
+
+    /* Pure browser mode: no API keys, no network requests from our code */
+    if (keys.primary === 'browser') {
+      return useBrowserFallback(null, '').then(finish, fail);
+    }
+
+    if (!blob || blob.size === 0) {
+      var emptyErr = new Error('Микрофон не записал звук — проверьте выбранный микрофон в браузере и скажите громче');
+      emptyErr.isSilent = true;
+      return useBrowserFallback(emptyErr, emptyErr.message).then(finish, fail);
+    }
+
     if (onStatus) onStatus('Подготовка WAV (16 кГц, моно) и проверка уровня звука...');
 
     return convertBlobToWav(blob).then(function (wavInfo) {
-      var keys = getApiKeys();
       var chain = [];
       if (keys.primary === 'gladia') {
-        chain.push(function () { return transcribeWithGladia(wavInfo.wavBlob, keys.gladiaKey, onStatus); });
-        chain.push(function () { return transcribeWithGemini(wavInfo, keys.geminiKey, onStatus); });
-        if (keys.groqKey) chain.push(function () { return transcribeWithGroq(wavInfo.wavBlob, keys.groqKey, onStatus); });
+        chain.push({ label: 'Gladia API v2', run: function () { return transcribeWithGladia(wavInfo.wavBlob, keys.gladiaKey, onStatus); } });
+        chain.push({ label: 'Gemini API', run: function () { return transcribeWithGemini(wavInfo, keys.geminiKey, onStatus); } });
       } else if (keys.primary === 'groq' && keys.groqKey) {
-        chain.push(function () { return transcribeWithGroq(wavInfo.wavBlob, keys.groqKey, onStatus); });
-        chain.push(function () { return transcribeWithGemini(wavInfo, keys.geminiKey, onStatus); });
-        chain.push(function () { return transcribeWithGladia(wavInfo.wavBlob, keys.gladiaKey, onStatus); });
+        chain.push({ label: 'Groq Whisper', run: function () { return transcribeWithGroq(wavInfo.wavBlob, keys.groqKey, onStatus); } });
+        chain.push({ label: 'Gemini API', run: function () { return transcribeWithGemini(wavInfo, keys.geminiKey, onStatus); } });
       } else {
-        /* Default primary: Gemini API with clean 16 kHz mono WAV */
-        chain.push(function () { return transcribeWithGemini(wavInfo, keys.geminiKey, onStatus); });
-        chain.push(function () { return transcribeWithGladia(wavInfo.wavBlob, keys.gladiaKey, onStatus); });
-        if (keys.groqKey) chain.push(function () { return transcribeWithGroq(wavInfo.wavBlob, keys.groqKey, onStatus); });
+        /* DEFAULT: strictly Gemini API (generativelanguage.googleapis.com) with clean 16 kHz mono WAV */
+        chain.push({ label: 'Gemini API', run: function () { return transcribeWithGemini(wavInfo, keys.geminiKey, onStatus); } });
       }
 
       var i = 0;
-      function next(prevErr) {
+      var firstErr = null;
+      var firstLabel = 'Gemini API';
+      function next(prevErr, prevLabel) {
+        if (prevErr && !firstErr) {
+          firstErr = prevErr;
+          firstLabel = prevLabel;
+        }
         if (prevErr && prevErr.isNoSpeech) {
-          return Promise.reject(prevErr);
+          /* API heard nothing: still try the browser transcript before giving up */
+          return useBrowserFallback(prevErr, prevErr.message);
         }
         if (i >= chain.length) {
-          return Promise.reject(prevErr || new Error('Не удалось расшифровать речь. Проверьте сеть и нажмите «Повторить отправку».'));
+          return useBrowserFallback(firstErr, describeSttError(firstErr, firstLabel));
         }
-        var fn = chain[i++];
-        return fn().catch(function (err) { return next(err); });
+        var step = chain[i++];
+        return step.run().catch(function (err) { return next(err, step.label); });
       }
 
-      return next(null);
-    }).then(function (result) {
-      recordingState = 'idle';
-      return result;
-    }, function (err) {
-      recordingState = 'idle';
-      throw err;
-    });
+      return next(null, null);
+    }, function (convErr) {
+      /* Silent / undecodable recording: the browser recognizer may still have the text */
+      return useBrowserFallback(convErr, describeSttError(convErr, 'Gemini API'));
+    }).then(finish, fail);
   }
 
   function cleanupAudioTracks() {
@@ -1467,8 +1770,118 @@
     } catch (e) {}
   }
 
+  /* Dedicated standalone browser dictation (no MediaRecorder, no API keys) */
+  var directSpeech = { rec: null, active: false, onDone: null, onFail: null, finalText: '', interimText: '', lang: 'kk-KZ', triedRu: false, error: '' };
+
+  function stopDirectSpeech() {
+    if (!directSpeech.active) return false;
+    directSpeech.active = false;
+    try { if (directSpeech.rec) directSpeech.rec.stop(); } catch (e) {}
+    recordingState = 'idle';
+    return true;
+  }
+
+  function startDirectBrowserSpeech(options) {
+    var opts = options || {};
+    if (!SpeechRecCtor) {
+      return Promise.reject(new Error('Ваш браузер не поддерживает Web Speech API. Откройте страницу в Chrome или Edge.'));
+    }
+    if (recordingState !== 'idle') {
+      return Promise.reject(new Error('Запись уже выполняется.'));
+    }
+
+    directSpeech.finalText = '';
+    directSpeech.interimText = '';
+    directSpeech.error = '';
+    directSpeech.triedRu = false;
+    directSpeech.lang = 'kk-KZ';
+    directSpeech.active = true;
+    recordingState = 'recording';
+    recordingStartMs = Date.now();
+
+    function launchDirect(lang) {
+      var rec = new SpeechRecCtor();
+      directSpeech.rec = rec;
+      directSpeech.lang = lang;
+      rec.lang = lang;
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+
+      rec.onresult = function (ev) {
+        var interim = '';
+        for (var i = ev.resultIndex; i < ev.results.length; i++) {
+          var r = ev.results[i];
+          var txt = r && r[0] ? String(r[0].transcript || '').trim() : '';
+          if (!txt) continue;
+          if (r.isFinal) {
+            directSpeech.finalText = directSpeech.finalText ? (directSpeech.finalText + ' ' + txt) : txt;
+          } else {
+            interim += (interim ? ' ' : '') + txt;
+          }
+        }
+        directSpeech.interimText = interim;
+      };
+
+      rec.onerror = function (ev) {
+        var code = ev && ev.error ? ev.error : 'unknown';
+        directSpeech.error = code;
+        if ((code === 'language-not-supported' || code === 'no-speech') && !directSpeech.triedRu && !directSpeech.finalText && !directSpeech.interimText) {
+          directSpeech.triedRu = true;
+          directSpeech.pendingLang = 'ru-RU';
+        }
+      };
+
+      rec.onend = function () {
+        if (directSpeech.rec !== rec) return;
+        if (directSpeech.pendingLang && directSpeech.active) {
+          var nextLang = directSpeech.pendingLang;
+          directSpeech.pendingLang = null;
+          launchDirect(nextLang);
+          return;
+        }
+        var combined = (directSpeech.finalText + ' ' + directSpeech.interimText).replace(/\s+/g, ' ').trim();
+        /* If kk-KZ ended empty and we haven't tried ru-RU yet while still waiting, switch smoothly */
+        if (!combined && directSpeech.active && !directSpeech.triedRu) {
+          directSpeech.triedRu = true;
+          launchDirect('ru-RU');
+          return;
+        }
+        directSpeech.active = false;
+        recordingState = 'idle';
+        if (combined) {
+          if (typeof opts.onResult === 'function') {
+            opts.onResult({ text: combined, provider: 'Браузер (Web Speech API · ' + directSpeech.lang + ')' });
+          }
+        } else if (typeof opts.onError === 'function') {
+          opts.onError(new Error('Распознавание браузером (' + directSpeech.lang + '): ' + describeShadowError(directSpeech.error || 'no-speech') + '.'));
+        }
+      };
+
+      try {
+        rec.start();
+      } catch (e) {
+        directSpeech.active = false;
+        recordingState = 'idle';
+        if (typeof opts.onError === 'function') {
+          opts.onError(new Error('Не удалось запустить Web Speech API в браузере.'));
+        }
+      }
+    }
+
+    launchDirect('kk-KZ');
+    return Promise.resolve(true);
+  }
+
   function startRecording(options) {
     var opts = options || {};
+    var keys = getApiKeys();
+    if (keys.primary === 'browser' && SpeechRecCtor && typeof opts.onDirectResult === 'function') {
+      return startDirectBrowserSpeech({
+        onResult: opts.onDirectResult,
+        onError: opts.onDirectError
+      });
+    }
     if (recordingState !== 'idle') return Promise.reject(new Error('Запись уже выполняется.'));
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof global.MediaRecorder === 'undefined') {
       return Promise.reject(new Error('Браузер не поддерживает запись с микрофона. Используйте ручной ввод или демо-фразы.'));
@@ -1505,6 +1918,9 @@
       recordingStartMs = Date.now();
       mediaRecorder.start();
 
+      /* Parallel browser recognizer (Web Speech API) as an instant fallback */
+      startShadowRecognition();
+
       if (opts.autoStopOnSilence === true) {
         startSilenceMonitor(stream, function () { stopRecording(); });
       }
@@ -1513,7 +1929,11 @@
   }
 
   function stopRecording() {
+    if (directSpeech.active) {
+      return stopDirectSpeech();
+    }
     if (!mediaRecorder || recordingState !== 'recording') return false;
+    stopShadowRecognition();
     try {
       if (mediaRecorder.state === 'recording') {
         try { mediaRecorder.requestData(); } catch (e) {}
@@ -1534,11 +1954,14 @@
 
   global.TilFlowVoice = {
     startRecording: startRecording,
+    startDirectBrowserSpeech: startDirectBrowserSpeech,
     stopRecording: stopRecording,
     convertBlobToWav: convertBlobToWav,
     transcribeBlob: transcribeBlob,
     retryLastTranscription: retryLastTranscription,
     hasLastBlob: function () { return !!(lastAudioBlob && lastAudioBlob.size > 0); },
+    isBrowserSttSupported: isBrowserSttSupported,
+    describeError: describeSttError,
     getState: function () { return recordingState; },
     getElapsedSec: function () { return recordingState === 'recording' ? Math.max(0, Math.floor((Date.now() - recordingStartMs) / 1000)) : 0; },
     speakKazakh: speakKazakh
@@ -1559,6 +1982,7 @@
     requestBotReply: requestBotReply,
     renderHighlightedText: renderHighlightedText,
     summarizeErrors: summarizeErrors,
+    compareKazakhSpeech: compareKazakhSpeech,
     speakKazakh: speakKazakh
   };
 })(window);

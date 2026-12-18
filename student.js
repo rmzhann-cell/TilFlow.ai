@@ -331,15 +331,32 @@
       return;
     }
 
+    var apiCfg = (global.TilFlowStore.getState().apiSettings) || {};
+    var providerTitle = apiCfg.mode === 'browser'
+      ? 'Браузер (Web Speech API)'
+      : (apiCfg.mode === 'gladia' ? 'Gladia API v2' : (apiCfg.mode === 'groq' ? 'Groq Whisper' : 'Gemini API'));
+
     cfg.setError('');
     cfg.setStatus('Запрос микрофона...');
     cfg.rerender();
 
     voice.startRecording({
       autoStopOnSilence: cfg.getAutoStop(),
+      onDirectResult: function (res) {
+        clearVoiceTimers();
+        cfg.setStatus('');
+        cfg.setError('');
+        cfg.onTranscript(res.text, res.provider);
+      },
+      onDirectError: function (err) {
+        clearVoiceTimers();
+        cfg.setStatus('');
+        cfg.setError((err && err.message) ? err.message : 'Ошибка Web Speech API браузера.');
+        cfg.rerender();
+      },
       onBlobReady: function (blob) {
         clearVoiceTimers();
-        cfg.setStatus('Расшифровка речи (Gemini API)...');
+        cfg.setStatus('Расшифровка речи (' + providerTitle + ')...');
         cfg.rerender();
 
         voice.transcribeBlob(blob, function (st) {
@@ -351,7 +368,11 @@
           cfg.onTranscript(res.text, res.provider);
         }).catch(function (err) {
           cfg.setStatus('');
-          cfg.setError((err && err.message) ? err.message : 'Сбой сети при расшифровке. Нажмите «Повторить отправку».');
+          var msg = (err && err.message) ? err.message : 'Запрос заблокирован CORS или сетью — проверьте провайдер Gemini в настройках API.';
+          if (voice.describeError && !err.friendly && !err.isNoSpeech && !err.isSilent) {
+            msg = voice.describeError(err, providerTitle);
+          }
+          cfg.setError(msg);
           cfg.rerender();
         });
       }
@@ -371,6 +392,32 @@
       cfg.setStatus('');
       cfg.setError((err && err.message) ? err.message : 'Микрофон недоступен. Используйте ручной ввод или демо-фразы.');
       cfg.rerender();
+    });
+  }
+
+  function runDirectSpeechWorkflow(cfg) {
+    var voice = global.TilFlowVoice;
+    if (!voice || typeof voice.startDirectBrowserSpeech !== 'function') return;
+    if (voice.getState() === 'recording') {
+      voice.stopRecording();
+      return;
+    }
+    cfg.setError('');
+    cfg.setStatus('Слушаю через браузер (Web Speech · kk-KZ / ru-RU)... Нажмите «Остановить» после фразы.');
+    cfg.rerender();
+    voice.startDirectBrowserSpeech({
+      onResult: function (res) {
+        clearVoiceTimers();
+        cfg.setStatus('');
+        cfg.setError('');
+        cfg.onTranscript(res.text, res.provider);
+      },
+      onError: function (err) {
+        clearVoiceTimers();
+        cfg.setStatus('');
+        cfg.setError((err && err.message) ? err.message : 'Распознавание браузером не сработало.');
+        cfg.rerender();
+      }
     });
   }
 
@@ -573,9 +620,11 @@
     }).join('');
 
     var activeSttMode = (state.apiSettings && state.apiSettings.mode) || 'gemini';
-    var sttBadgeText = activeSttMode === 'gladia'
-      ? 'Gladia API v2 · kk + ru'
-      : (activeSttMode === 'groq' ? 'Groq Whisper · kk + ru' : 'Gemini API · kk + ru');
+    var sttBadgeText = activeSttMode === 'browser'
+      ? 'Web Speech API · kk-KZ / ru-RU'
+      : (activeSttMode === 'gladia'
+          ? 'Gladia API v2 · kk + ru'
+          : (activeSttMode === 'groq' ? 'Groq Whisper · kk + ru' : 'Gemini API · kk + ru'));
     var textareaPlaceholder = isKk()
       ? 'Сөйлеңіз немесе сөйлем енгізіңіз (Қазақ тілі / Аралас сөйлеу / Орыс тілі)...'
       : 'Говорите или введите фразу (Казахский язык / Смешанная речь KZ-RU / Русский язык)...';
@@ -610,11 +659,18 @@
 
             '<div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[#52525B]">' +
               '<span id="routeVoiceStatusText">' + esc(routeVoiceStatus || tr('st_voice_hint')) + '</span>' +
-              (canRetry
-                ? '<button type="button" id="btnRouteVoiceRetry" class="tf-btn-secondary !text-xs !py-1 !px-2.5 !border-[#0F766E] !text-[#0F766E]">' +
-                    '<i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i><span>' + esc(tr('st_retry_send')) + '</span>' +
-                  '</button>'
-                : '') +
+              '<div class="flex flex-wrap items-center gap-1.5">' +
+                (routeVoiceError && global.TilFlowVoice && global.TilFlowVoice.isBrowserSttSupported && global.TilFlowVoice.isBrowserSttSupported()
+                  ? '<button type="button" id="btnRouteBrowserSpeech" class="tf-btn-secondary !text-xs !py-1 !px-2.5 !border-[#0F766E] !text-[#0F766E]">' +
+                      '<i data-lucide="mic" class="w-3.5 h-3.5"></i><span>Сказать через браузер (Web Speech)</span>' +
+                    '</button>'
+                  : '') +
+                (canRetry
+                  ? '<button type="button" id="btnRouteVoiceRetry" class="tf-btn-secondary !text-xs !py-1 !px-2.5 !border-[#0F766E] !text-[#0F766E]">' +
+                      '<i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i><span>' + esc(tr('st_retry_send')) + '</span>' +
+                    '</button>'
+                  : '') +
+              '</div>' +
             '</div>' +
 
             (routeVoiceError
@@ -820,6 +876,26 @@
             refreshIcons(document.getElementById('studentTabRoute'));
             triggerGeminiCoach(text, false);
             global.TilFlowApp.showToast('Речь расшифрована (' + provider + ').');
+          }
+        });
+      });
+    }
+
+    var btnDirectBrowser = document.getElementById('btnRouteBrowserSpeech');
+    if (btnDirectBrowser) {
+      btnDirectBrowser.addEventListener('click', function () {
+        runDirectSpeechWorkflow({
+          statusElId: 'routeVoiceStatusText',
+          setStatus: function (s) { routeVoiceStatus = s; },
+          setError: function (e) { routeVoiceError = e; },
+          rerender: function () { renderRouteTab(); refreshIcons(document.getElementById('studentTabRoute')); },
+          onTranscript: function (text, provider) {
+            routeDraft = text;
+            routeMessageMeta = { timestamp: new Date().toISOString(), provider: provider };
+            renderRouteTab();
+            refreshIcons(document.getElementById('studentTabRoute'));
+            triggerGeminiCoach(text, false);
+            global.TilFlowApp.showToast('Речь распознана (' + provider + ').');
           }
         });
       });
@@ -1211,9 +1287,14 @@
             (botVoiceStatus || botVoiceError
               ? '<div class="flex flex-wrap items-center justify-between gap-2 text-xs ' + (botVoiceError ? 'text-[#991B1B]' : 'text-[#0F766E]') + '">' +
                   '<span id="botVoiceStatusText">' + esc(botVoiceError || botVoiceStatus) + '</span>' +
-                  (canRetry
-                    ? '<button type="button" id="btnBotVoiceRetry" class="tf-btn-secondary !text-xs !py-1 !px-2.5">' + esc(tr('st_retry_send')) + '</button>'
-                    : '') +
+                  '<div class="flex flex-wrap items-center gap-1.5">' +
+                    (botVoiceError && global.TilFlowVoice && global.TilFlowVoice.isBrowserSttSupported && global.TilFlowVoice.isBrowserSttSupported()
+                      ? '<button type="button" id="btnBotBrowserSpeech" class="tf-btn-secondary !text-xs !py-1 !px-2.5 !border-[#0F766E] !text-[#0F766E]">Сказать через браузер</button>'
+                      : '') +
+                    (canRetry
+                      ? '<button type="button" id="btnBotVoiceRetry" class="tf-btn-secondary !text-xs !py-1 !px-2.5">' + esc(tr('st_retry_send')) + '</button>'
+                      : '') +
+                  '</div>' +
                 '</div>'
               : '') +
 
@@ -1344,6 +1425,21 @@
       });
     }
 
+    var btnBotBrowser = document.getElementById('btnBotBrowserSpeech');
+    if (btnBotBrowser) {
+      btnBotBrowser.addEventListener('click', function () {
+        runDirectSpeechWorkflow({
+          statusElId: 'botVoiceStatusText',
+          setStatus: function (s) { botVoiceStatus = s; },
+          setError: function (e) { botVoiceError = e; },
+          rerender: function () { renderMain(); },
+          onTranscript: function (text) {
+            sendBotTurn(text);
+          }
+        });
+      });
+    }
+
     var btnBotRetry = document.getElementById('btnBotVoiceRetry');
     if (btnBotRetry) {
       btnBotRetry.addEventListener('click', function () {
@@ -1391,8 +1487,16 @@
       var latestForAsg = myResponses.find(function (r) { return r.assignmentId === asg.id; });
       var isCompleted = Boolean(latestForAsg || (asg.completedBy && asg.completedBy[currentSession.userId]));
       var isWorkOpen = activeAssignmentWorkId === asg.id;
+      var asgType = asg.type === 'grammar' || asg.type === 'pronunciation' ? asg.type : 'route';
+      var isPracticeAsg = asgType === 'grammar' || asgType === 'pronunciation';
       var asgDest = global.TilFlowStore.normalizeDestination(asg.destination);
       var draftAnalysis = isWorkOpen && assignmentDraft.trim() ? global.TilFlowAnalyzer.analyze(assignmentDraft, asgDest) : null;
+
+      var typeOrDestBadge = asgType === 'grammar'
+        ? '<span class="tf-badge tf-badge-sov font-semibold">' + esc(tr('asg_type_grammar')) + '</span>'
+        : (asgType === 'pronunciation'
+          ? '<span class="tf-badge tf-badge-accent font-semibold">' + esc(tr('asg_type_pronunciation')) + '</span>'
+          : '<span class="tf-badge tf-badge-ok font-semibold">' + esc(tr('dest_badge_prefix') + ' ' + formatDestBadgeText(asgDest)) + '</span>');
 
       return (
         '<article class="tf-card p-5 space-y-3.5" data-student-asg-card="' + esc(asg.id) + '">' +
@@ -1400,9 +1504,7 @@
             '<div>' +
               '<div class="flex flex-wrap items-center gap-2">' +
                 (!isCompleted ? '<span class="tf-badge tf-badge-accent font-semibold">' + esc(tr('st_asg_new')) + '</span>' : '') +
-                '<span class="tf-badge tf-badge-ok font-semibold">' +
-                  esc(tr('dest_badge_prefix') + ' ' + formatDestBadgeText(asgDest)) +
-                '</span>' +
+                typeOrDestBadge +
                 (asg.targetStudentId === currentSession.userId
                   ? '<span class="tf-badge tf-badge-sov font-medium">' + esc(tr('st_asg_personal')) + '</span>'
                   : (asg.targetLabel ? '<span class="tf-badge">' + esc(asg.targetLabel) + '</span>' : '')) +
@@ -1448,10 +1550,15 @@
             : '') +
 
           '<div class="flex flex-wrap items-center gap-2 pt-1">' +
-            '<button type="button" data-open-in-route="' + esc(asg.id) + '" class="tf-btn-primary !text-xs !py-2 !px-3.5">' +
-              '<i data-lucide="map-pin" class="w-3.5 h-3.5"></i>' +
-              '<span>' + esc(tr('dest_do_on_map')) + '</span>' +
-            '</button>' +
+            (isPracticeAsg
+              ? '<button type="button" data-open-in-practice="' + esc(asg.id) + '" class="tf-btn-primary !text-xs !py-2 !px-3.5">' +
+                  '<i data-lucide="' + (asgType === 'pronunciation' ? 'mic' : 'book-check') + '" class="w-3.5 h-3.5"></i>' +
+                  '<span>' + esc(asgType === 'pronunciation' ? tr('asg_open_pronunciation') : tr('asg_open_grammar')) + '</span>' +
+                '</button>'
+              : '<button type="button" data-open-in-route="' + esc(asg.id) + '" class="tf-btn-primary !text-xs !py-2 !px-3.5">' +
+                  '<i data-lucide="map-pin" class="w-3.5 h-3.5"></i>' +
+                  '<span>' + esc(tr('dest_do_on_map')) + '</span>' +
+                '</button>') +
             '<button type="button" data-toggle-work="' + esc(asg.id) + '" class="tf-btn-secondary !text-xs !py-2 !px-3.5">' +
               '<i data-lucide="mic" class="w-3.5 h-3.5"></i>' +
               '<span>' + esc(isWorkOpen ? tr('st_asg_hide') : (isCompleted ? tr('st_asg_redo') : tr('st_asg_do'))) + '</span>' +
@@ -1472,9 +1579,14 @@
                   '</label>' +
                 '</div>' +
                 (assignmentVoiceStatus || assignmentVoiceError
-                  ? '<div class="flex items-center justify-between gap-2 text-xs ' + (assignmentVoiceError ? 'text-[#991B1B]' : 'text-[#0F766E]') + '">' +
+                  ? '<div class="flex flex-wrap items-center justify-between gap-2 text-xs ' + (assignmentVoiceError ? 'text-[#991B1B]' : 'text-[#0F766E]') + '">' +
                       '<span id="asgVoiceStatusText">' + esc(assignmentVoiceError || assignmentVoiceStatus) + '</span>' +
-                      (canRetry ? '<button type="button" id="btnAsgVoiceRetry" class="tf-btn-secondary !text-xs !py-1 !px-2">Повторить отправку</button>' : '') +
+                      '<div class="flex flex-wrap items-center gap-1.5">' +
+                        (assignmentVoiceError && global.TilFlowVoice && global.TilFlowVoice.isBrowserSttSupported && global.TilFlowVoice.isBrowserSttSupported()
+                          ? '<button type="button" id="btnAsgBrowserSpeech" class="tf-btn-secondary !text-xs !py-1 !px-2 !border-[#0F766E] !text-[#0F766E]">Сказать через браузер</button>'
+                          : '') +
+                        (canRetry ? '<button type="button" id="btnAsgVoiceRetry" class="tf-btn-secondary !text-xs !py-1 !px-2">' + esc(tr('st_retry_send')) + '</button>' : '') +
+                      '</div>' +
                     '</div>'
                   : '') +
                 '<div class="flex flex-wrap gap-1">' + kzBar + '</div>' +
@@ -1512,6 +1624,21 @@
     container.querySelectorAll('[data-open-in-route]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         activateAssignmentOnMap(btn.getAttribute('data-open-in-route'));
+      });
+    });
+
+    container.querySelectorAll('[data-open-in-practice]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var asgId = btn.getAttribute('data-open-in-practice');
+        var asgObj = global.TilFlowStore.getAssignmentById(asgId);
+        if (global.TilFlowPractice && asgObj) {
+          global.TilFlowPractice.setTarget(
+            asgObj.type === 'pronunciation' ? 'pronunciation' : 'grammar',
+            asgObj.id
+          );
+        }
+        activeTab = 'practice';
+        renderAll();
       });
     });
 
@@ -1555,6 +1682,23 @@
           setStatus: function (s) { assignmentVoiceStatus = s; },
           setError: function (e) { assignmentVoiceError = e; },
           setTimer: function (t) { assignmentTimerInterval = t; },
+          rerender: function () { renderMain(); },
+          onTranscript: function (text, provider) {
+            assignmentDraft = text;
+            renderMain();
+            global.TilFlowApp.showToast('Речь распознана (' + provider + ').');
+          }
+        });
+      });
+    }
+
+    var btnAsgBrowser = document.getElementById('btnAsgBrowserSpeech');
+    if (btnAsgBrowser) {
+      btnAsgBrowser.addEventListener('click', function () {
+        runDirectSpeechWorkflow({
+          statusElId: 'asgVoiceStatusText',
+          setStatus: function (s) { assignmentVoiceStatus = s; },
+          setError: function (e) { assignmentVoiceError = e; },
           rerender: function () { renderMain(); },
           onTranscript: function (text, provider) {
             assignmentDraft = text;
@@ -1651,7 +1795,7 @@
       return (
         '<div class="p-3.5 rounded-lg border border-[#E4E4E7] bg-white space-y-2" data-student-history-resp="' + esc(r.id) + '">' +
           '<div class="flex flex-wrap items-center justify-between gap-2 text-xs">' +
-            '<span class="font-medium text-[#18181B]">' + esc(asg ? (isKk() && asg.titleKz ? asg.titleKz : asg.title) : (isKk() ? 'Жауап' : 'Ответ')) + '</span>' +
+            '<span class="font-medium text-[#18181B]">' + esc(asg ? (isKk() && asg.titleKz ? asg.titleKz : asg.title) : (r.customTitle || (isKk() ? 'Жауап' : 'Ответ'))) + '</span>' +
             '<div class="flex flex-wrap items-center gap-1.5">' +
               '<span class="tf-badge ' + modeMeta.badgeClass + ' !text-[10.5px] !py-0">' + esc(translateSpeechMode(modeLabel)) + '</span>' +
               '<span class="tf-badge ' + (isTeacherGraded ? 'tf-badge-accent font-semibold' : '') + ' !text-[10.5px] !py-0">' +
@@ -1886,6 +2030,10 @@
         renderBotTab(tabDynEl);
       } else if (activeTab === 'assignments') {
         renderAssignmentsTab(tabDynEl);
+      } else if (activeTab === 'practice') {
+        if (global.TilFlowPractice) {
+          global.TilFlowPractice.renderTab(tabDynEl, currentSession);
+        }
       } else if (activeTab === 'rating') {
         var curStu = global.TilFlowStore.getStudentById(currentSession.userId);
         if (global.TilFlowLeaderboard) {
@@ -1907,6 +2055,10 @@
     if (!currentSession) return;
     renderProfileCard();
     updateSidebarState();
+    if (global.TilFlowPractice && typeof global.TilFlowPractice.renderProverbBanner === 'function') {
+      global.TilFlowPractice.renderProverbBanner(currentSession);
+      refreshIcons(document.getElementById('studentProverbBanner'));
+    }
     renderMain();
   }
 

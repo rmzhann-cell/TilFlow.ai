@@ -61,6 +61,7 @@
   var asgDestPresetKey = 'library';
   var asgDestRuVal = 'Библиотека';
   var asgDestKkVal = 'Кітапхана';
+  var newAsgType = 'route';
 
   function esc(str) {
     return global.TilFlowAnalyzer.escapeHtml(str);
@@ -591,7 +592,7 @@
                 '<div class="p-4 rounded-lg border border-[#E4E4E7] bg-[#FAFAF9] space-y-2.5" data-teacher-resp-card="' + esc(r.id) + '">' +
                   '<div class="flex flex-wrap items-center justify-between gap-2 text-xs">' +
                     '<div class="flex flex-wrap items-center gap-1.5">' +
-                      '<span class="font-semibold text-[#18181B]">' + esc(asg ? (isKk() && asg.titleKz ? asg.titleKz : asg.title) : (isKk() ? 'Оқушы жауабы' : 'Ответ ученика')) + '</span>' +
+                      '<span class="font-semibold text-[#18181B]">' + esc(asg ? (isKk() && asg.titleKz ? asg.titleKz : asg.title) : (r.customTitle || (isKk() ? 'Оқушы жауабы' : 'Ответ ученика'))) + '</span>' +
                       '<span class="tf-badge !text-[10.5px] !py-0">' + esc(translateSpeechMode(enriched.speechMode)) + '</span>' +
                     '</div>' +
                     '<div class="flex flex-wrap items-center gap-1.5">' +
@@ -874,6 +875,11 @@
       var destBadgeText = dest.ru && dest.kk && dest.ru.toLowerCase() !== dest.kk.toLowerCase()
         ? (isKk() ? (dest.kk + ' / ' + dest.ru) : (dest.ru + ' / ' + dest.kk))
         : (dest.ru || dest.kk);
+      var typeBadgeHtml = asg.type === 'grammar'
+        ? '<span class="tf-badge tf-badge-sov !text-[11px] font-semibold">' + esc(tr('asg_type_grammar')) + '</span>'
+        : (asg.type === 'pronunciation'
+          ? '<span class="tf-badge tf-badge-accent !text-[11px] font-semibold">' + esc(tr('asg_type_pronunciation')) + '</span>'
+          : '<span class="tf-badge tf-badge-ok !text-[11px] font-semibold">' + esc(tr('dest_badge_prefix') + ' ' + destBadgeText) + '</span>');
 
       var statusBadge;
       if (asg.targetStudentId) {
@@ -892,9 +898,7 @@
         '<div class="tf-card p-4 flex flex-wrap items-start justify-between gap-3" data-teacher-asg-card="' + esc(asg.id) + '">' +
           '<div class="min-w-0 flex-1">' +
             '<div class="flex flex-wrap items-center gap-1.5">' +
-              '<span class="tf-badge tf-badge-ok !text-[11px] font-semibold">' +
-                esc(tr('dest_badge_prefix') + ' ' + destBadgeText) +
-              '</span>' +
+              typeBadgeHtml +
               '<span class="tf-badge ' + (asg.targetStudentId ? 'tf-badge-sov' : 'tf-badge-accent') + ' !text-[11px]">' +
                 esc(asg.targetLabel || 'Весь класс') +
               '</span>' +
@@ -979,12 +983,28 @@
             '<h2 class="text-[15px] font-semibold text-[#18181B]">' + esc(tr('tc_asg_form_title')) + '</h2>' +
 
             '<div>' +
+              '<span class="block text-xs font-medium text-[#52525B] mb-1">' + esc(tr('asg_type_label')) + '</span>' +
+              '<div class="grid grid-cols-3 gap-1.5">' +
+                ['route', 'grammar', 'pronunciation'].map(function (tKey) {
+                  var active = newAsgType === tKey;
+                  var lblKey = tKey === 'route' ? 'asg_type_route' : (tKey === 'grammar' ? 'asg_type_grammar' : 'asg_type_pronunciation');
+                  return (
+                    '<button type="button" data-new-asg-type="' + tKey + '" ' +
+                    'class="px-2 py-1.5 text-[11.5px] rounded-md border transition-colors text-center ' +
+                    (active ? 'bg-[#0F766E] text-white border-[#0F766E] font-medium' : 'bg-white text-[#52525B] border-[#E4E4E7] hover:border-[#0F766E] hover:text-[#18181B]') +
+                    '">' + esc(tr(lblKey)) + '</button>'
+                  );
+                }).join('') +
+              '</div>' +
+            '</div>' +
+
+            '<div>' +
               '<label for="asgTitle" class="block text-xs font-medium text-[#52525B] mb-1">' + esc(tr('tc_asg_name')) + '</label>' +
               '<input type="text" id="asgTitle" class="tf-input !text-xs" placeholder="' + esc(isKk() ? 'Мысалы: Мектептен базарға дейінгі бағыт' : 'Например: Маршрут от школы до рынка') + '" required />' +
             '</div>' +
 
             /* Universal Route Destination Picker (Presets + Any Custom Object) */
-            '<div class="tf-card-subtle p-3 space-y-2.5" id="asgDestinationBuilder">' +
+            '<div class="tf-card-subtle p-3 space-y-2.5' + (newAsgType === 'route' ? '' : ' hidden') + '" id="asgDestinationBuilder">' +
               '<div class="flex items-center justify-between gap-2">' +
                 '<span class="text-xs font-semibold text-[#18181B]">' + esc(tr('dest_section_title')) + '</span>' +
                 '<span class="text-[11px] text-[#0F766E] font-medium">' + esc(asgDestRuVal || '—') + '</span>' +
@@ -993,7 +1013,7 @@
               '<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">' +
                 '<div>' +
                   '<label for="asgDestRu" class="block text-[11px] font-medium text-[#52525B] mb-1">' + esc(tr('dest_input_ru')) + '</label>' +
-                  '<input type="text" id="asgDestRu" class="tf-input !text-xs !py-1.5" value="' + esc(asgDestRuVal) + '" placeholder="' + esc(tr('dest_input_ru_ph')) + '" required />' +
+                  '<input type="text" id="asgDestRu" class="tf-input !text-xs !py-1.5" value="' + esc(asgDestRuVal) + '" placeholder="' + esc(tr('dest_input_ru_ph')) + '"' + (newAsgType === 'route' ? ' required' : '') + ' />' +
                 '</div>' +
                 '<div>' +
                   '<label for="asgDestKk" class="block text-[11px] font-medium text-[#52525B] mb-1">' + esc(tr('dest_input_kk')) + '</label>' +
@@ -1126,6 +1146,20 @@
       });
     }
 
+    var destBuilderEl = document.getElementById('asgDestinationBuilder');
+    container.querySelectorAll('[data-new-asg-type]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        newAsgType = btn.getAttribute('data-new-asg-type') || 'route';
+        container.querySelectorAll('[data-new-asg-type]').forEach(function (b) {
+          var isAct = b.getAttribute('data-new-asg-type') === newAsgType;
+          b.className = 'px-2 py-1.5 text-[11.5px] rounded-md border transition-colors text-center ' +
+            (isAct ? 'bg-[#0F766E] text-white border-[#0F766E] font-medium' : 'bg-white text-[#52525B] border-[#E4E4E7] hover:border-[#0F766E] hover:text-[#18181B]');
+        });
+        if (destBuilderEl) destBuilderEl.classList.toggle('hidden', newAsgType !== 'route');
+        if (destRuInput) destRuInput.required = (newAsgType === 'route');
+      });
+    });
+
     var form = document.getElementById('createAssignmentForm');
     if (form) {
       form.addEventListener('submit', function (ev) {
@@ -1138,13 +1172,15 @@
         var rawDestKk = (destKkInput ? destKkInput.value : asgDestKkVal).trim();
         if (!title || !desc) return;
 
-        var destObj = global.TilFlowStore.normalizeDestination({
-          key: asgDestPresetKey,
-          ru: rawDestRu,
-          kk: rawDestKk,
-          osmQuery: rawDestRu,
-          custom: asgDestPresetKey === 'custom'
-        });
+        var destObj = newAsgType === 'route'
+          ? global.TilFlowStore.normalizeDestination({
+              key: asgDestPresetKey,
+              ru: rawDestRu,
+              kk: rawDestKk,
+              osmQuery: rawDestRu,
+              custom: asgDestPresetKey === 'custom'
+            })
+          : null;
 
         var targetStudentId = null;
         var targetLabel = 'Весь класс 7 «Б»';
@@ -1157,12 +1193,18 @@
           targetLabel = 'Все 7-е классы';
         }
 
-        var dynamicKeywords = ['мектептен', 'түзу жүремін', 'бағдаршамнан кейін', destObj.kkTo || destObj.kk];
+        var dynamicKeywords = newAsgType === 'route'
+          ? ['мектептен', 'түзу жүремін', 'бағдаршамнан кейін', destObj.kkTo || destObj.kk]
+          : (newAsgType === 'grammar'
+            ? ['мектептен', 'базарға', 'бағдаршамның жанында']
+            : ['ә', 'і', 'ң', 'ғ', 'ү', 'ұ', 'қ', 'ө', 'һ']);
 
         global.TilFlowStore.addAssignment({
           title: title,
-          titleKz: destObj.kk ? ('Мектептен «' + destObj.kk + '» бағыты') : '',
-          type: 'route',
+          titleKz: newAsgType === 'route' && destObj && destObj.kk
+            ? ('Мектептен «' + destObj.kk + '» бағыты')
+            : title,
+          type: newAsgType,
           focus: focus,
           targetStudentId: targetStudentId,
           targetLabel: targetLabel,
@@ -1171,11 +1213,12 @@
           description: desc,
           keywords: dynamicKeywords
         });
+        newAsgType = 'route';
         asgDestPresetKey = 'library';
         asgDestRuVal = 'Библиотека';
         asgDestKkVal = 'Кітапхана';
         global.TilFlowApp.showToast(
-          (isKk() ? 'Тапсырма жіберілді: «' : 'Задание «') + title + '» · ' + destObj.ru + ' (' + targetLabel + ').'
+          (isKk() ? 'Тапсырма жіберілді: «' : 'Задание «') + title + '» (' + targetLabel + ').'
         );
       });
     }
@@ -1253,13 +1296,14 @@
   function renderSettingsTab(container, scoped) {
     var state = scoped.state;
     var cfg = state.apiSettings || {};
-    var activeMode = cfg.mode === 'gladia' || cfg.mode === 'groq' ? cfg.mode : 'gemini';
+    var activeMode = (cfg.mode === 'gladia' || cfg.mode === 'groq' || cfg.mode === 'browser') ? cfg.mode : 'gemini';
     var diag = global.TilFlowStore.getSyncDiagnostics();
 
     var providers = [
-      { id: 'gemini', title: 'Gemini API', sub: '3.5-flash-lite → 3.5-flash → 4-hydrogen (основной)' },
-      { id: 'gladia', title: 'Gladia API v2', sub: 'kk + ru code-switching (резерв 1)' },
-      { id: 'groq', title: 'Groq Whisper', sub: 'whisper-large-v3-turbo (резерв 2)' }
+      { id: 'gemini', title: 'Gemini API', sub: '3.5-flash-lite → 3.5-flash → 4-hydrogen (по умолчанию)' },
+      { id: 'browser', title: 'Браузер (Web Speech)', sub: 'kk-KZ / ru-RU без API-ключей и CORS' },
+      { id: 'groq', title: 'Groq Whisper', sub: 'whisper-large-v3-turbo (резерв с ключом)' },
+      { id: 'gladia', title: 'Gladia API v2', sub: 'CORS может блокировать в браузере' }
     ];
 
     container.innerHTML =
@@ -1279,8 +1323,8 @@
               '</button>' +
             '</div>' +
 
-            /* 3-way Voice Provider Selector */
-            '<div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">' +
+            /* 4-way Voice Provider Selector */
+            '<div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">' +
               providers.map(function (p) {
                 var act = activeMode === p.id;
                 return (

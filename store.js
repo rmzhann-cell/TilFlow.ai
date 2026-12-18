@@ -856,6 +856,7 @@
         modelName: 'gemini-3.5-flash-lite -> gemini-3.5-flash -> gemini-4-hydrogen',
         apiKey: 'AQ.Ab8RN6JjDamX52DMmHjx8b-sm6repidHCwxNbKVH1-Ulj_wU3w',
         geminiKeyMigratedV3: true,
+        voiceDefaultMigratedV5: true,
         strictness: 'standard_47'
       },
       ratingSeedMigratedV4: true
@@ -900,6 +901,15 @@
           parsed.apiSettings.mode = 'gemini';
           parsed.apiSettings.provider = 'gemini_api';
           parsed.apiSettings.geminiKeyMigratedV3 = true;
+          migrated = true;
+        }
+        /* Strictly default to Gemini API (not Gladia, which can be CORS-blocked in browsers) */
+        if (parsed.apiSettings.voiceDefaultMigratedV5 !== true) {
+          if (!parsed.apiSettings.mode || parsed.apiSettings.mode === 'gladia') {
+            parsed.apiSettings.mode = 'gemini';
+            parsed.apiSettings.provider = 'gemini_api';
+          }
+          parsed.apiSettings.voiceDefaultMigratedV5 = true;
           migrated = true;
         }
       }
@@ -1142,7 +1152,9 @@
     var errCounts = { case: 0, russism: 0, sov: 0, total: 0 };
 
     list.forEach(function (r) {
-      completedIds[r.assignmentId] = true;
+      if (r.assignmentId && getAssignmentById(r.assignmentId)) {
+        completedIds[r.assignmentId] = true;
+      }
       sumScore += Number(r.score || 0);
       sumGrade10 += Number(getEffectiveGrade(r) || 0);
       (r.errors || []).forEach(function (err) {
@@ -1409,10 +1421,43 @@
     }
   }
 
+  function awardStudentXp(studentId, xpAmount, titleText, detailText) {
+    var student = getStudentById(studentId);
+    if (!student) return null;
+    var delta = Math.max(0, Math.round(Number(xpAmount || 0)));
+    student.xp = Number(student.xp || 0) + delta;
+    pushActivityEvent({
+      type: 'xp_awarded',
+      actor: student.name,
+      studentId: student.id,
+      title: titleText || (student.name + ' получил(а) +' + delta + ' XP'),
+      detail: detailText || (student.grade + ' · ' + student.school + ', ' + student.city)
+    });
+    commit({
+      type: 'xp_awarded',
+      actor: student.name,
+      message: student.name + ' +' + delta + ' XP'
+    });
+    return student;
+  }
+
   /* Mutations */
   function addResponse(payload) {
     var student = getStudentById(payload.studentId);
-    var asg = getAssignmentById(payload.assignmentId || 'asg_route_library');
+    var responseType = payload.responseType || 'route';
+    var explicitAsgId = payload.assignmentId || '';
+    var asg = explicitAsgId ? getAssignmentById(explicitAsgId) : null;
+    if (!asg && !explicitAsgId) {
+      asg = state.assignments.find(function (a) {
+        var forMe = !a.targetStudentId || a.targetStudentId === payload.studentId;
+        var notDone = !(a.completedBy && a.completedBy[payload.studentId]);
+        return a.type === responseType && forMe && notDone;
+      }) || null;
+      if (responseType === 'route' && !asg) {
+        asg = getAssignmentById('asg_route_library');
+      }
+    }
+    var resolvedAsgId = asg ? asg.id : (explicitAsgId || ('practice_' + responseType));
     var xpDelta = typeof payload.xpAward === 'number' ? payload.xpAward : 25;
     var scoreVal = typeof payload.score === 'number' ? payload.score : 80;
     var autoGradeVal = typeof payload.auto_grade === 'number' && !isNaN(payload.auto_grade)
@@ -1421,7 +1466,9 @@
     var resp = {
       id: 'resp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
       studentId: payload.studentId,
-      assignmentId: payload.assignmentId || 'asg_route_library',
+      assignmentId: resolvedAsgId,
+      responseType: responseType,
+      customTitle: String(payload.customTitle || '').trim(),
       text: String(payload.text || '').trim(),
       score: scoreVal,
       auto_grade: autoGradeVal,
@@ -1441,11 +1488,12 @@
       asg.completedBy[payload.studentId] = resp.id;
       asg.status = 'completed';
     }
+    var labelTitle = asg ? (' («' + asg.title + '»)') : (resp.customTitle ? (' (' + resp.customTitle + ')') : '');
     pushActivityEvent({
       type: 'response_added',
       actor: student ? student.name : 'Ученик',
       studentId: student ? student.id : null,
-      title: (student ? student.name : 'Ученик') + ' отправил(а) ответ' + (asg ? ' («' + asg.title + '»)' : ''),
+      title: (student ? student.name : 'Ученик') + ' отправил(а) ответ' + labelTitle,
       detail: (student ? student.grade + ' · ' + student.school + ', ' + student.city : '') + ' · ' + resp.auto_grade + '/10 (' + resp.score + '%)' + (resp.speechMode ? ' · ' + resp.speechMode : '')
     });
     commit({
@@ -1544,12 +1592,17 @@
       createdBy: state.teacher.name
     };
     state.assignments.unshift(asg);
+    var eventDetailSuffix = asg.type === 'grammar'
+      ? ' · Грамматика'
+      : (asg.type === 'pronunciation'
+        ? ' · Произношение'
+        : ' · Цель: ' + dest.ru + ' (' + dest.kk + ')');
     pushActivityEvent({
       type: 'assignment_added',
       actor: state.teacher.name,
       studentId: asg.targetStudentId,
       title: 'Выдано новое задание: «' + asg.title + '»',
-      detail: asg.targetLabel + ' · Цель: ' + dest.ru + ' (' + dest.kk + ')'
+      detail: asg.targetLabel + eventDetailSuffix
     });
     commit({
       type: 'assignment_added',
@@ -1881,6 +1934,7 @@
     getStudentLeaderboard: getStudentLeaderboard,
     getSchoolLeaderboard: getSchoolLeaderboard,
     getStudentRanks: getStudentRanks,
+    awardStudentXp: awardStudentXp,
     addResponse: addResponse,
     updateResponseFeedback: updateResponseFeedback,
     addAssignment: addAssignment,

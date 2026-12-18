@@ -318,6 +318,13 @@
             <span id="studentPendingBadge" class="tf-nav-badge">0</span>
           </button>
 
+          <button type="button" class="tf-nav-item" data-student-tab="practice">
+            <span class="tf-nav-item-left">
+              <i data-lucide="book-check" class="w-4 h-4 shrink-0"></i>
+              <span data-i18n="st_tab_practice" class="truncate">Грамматика и произношение</span>
+            </span>
+          </button>
+
           <button type="button" class="tf-nav-item" data-student-tab="progress">
             <span class="tf-nav-item-left">
               <i data-lucide="book-open" class="w-4 h-4 shrink-0"></i>
@@ -349,6 +356,7 @@
 
       <main class="tf-main">
         <div id="studentMainContent" class="tf-main-inner">
+          <div id="studentProverbBanner"></div>
           <!-- TAB 1: ROUTE & INTERACTIVE KAZAKHSTAN MAP (embedded persistently in index.html) -->
           <section id="studentTabRoute" class="space-y-5" aria-label="Маршрут и карта">
             <div class="flex flex-wrap items-start justify-between gap-3">
@@ -733,6 +741,7 @@
   <script src="./analyzer.js"></script>
   <script src="./map.js"></script>
   <script src="./leaderboard.js"></script>
+  <script src="./practice.js"></script>
   <script src="./student.js"></script>
   <script src="./teacher.js"></script>
   <script src="./app.js"></script>
